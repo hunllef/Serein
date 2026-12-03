@@ -52,6 +52,40 @@ fn socket_failure(error: tokio_tungstenite::tungstenite::Error) -> Failure {
 		_ => Failure::Network,
 	}
 }
+/// Names a socket error for the log by its kind alone; the error's own text is never kept.
+fn socket_error_cause(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+	use std::io::ErrorKind;
+	use tokio_tungstenite::tungstenite::Error;
+	match error {
+		Error::ConnectionClosed | Error::AlreadyClosed => "socket already closed",
+		Error::Io(error) => match error.kind() {
+			ErrorKind::ConnectionReset => "socket reset by peer",
+			ErrorKind::ConnectionAborted => "socket aborted",
+			ErrorKind::UnexpectedEof => "socket ended mid-frame",
+			ErrorKind::TimedOut => "socket timed out",
+			ErrorKind::BrokenPipe => "socket broken pipe",
+			_ => "socket I/O error",
+		},
+		Error::Tls(_) => "socket TLS error",
+		Error::Protocol(
+			tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+		) => "socket ended without a close frame",
+		Error::Protocol(_) => "socket protocol error",
+		Error::Capacity(_) => "socket frame too large",
+		_ => "socket error",
+	}
+}
+/// Reports why an established connection is replaced when Discord sent no close frame.
+fn left(report: &(dyn Fn(Report) + Sync), ready: bool, cause: &'static str, code: Option<u16>) {
+	report(Report {
+		cause,
+		dispatch: "",
+		code,
+		ready,
+		recoveries: 0,
+		action: Action::Reconnecting,
+	});
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reconnect {
@@ -1992,6 +2026,7 @@ async fn run_session(
 					}
 				}
 				_ = tokio::time::sleep_until(probe_deadline.unwrap_or(ready_deadline)), if probe_deadline.is_some() => {
+					left(report, was_ready, "recovery probe not acknowledged", None);
 					skip_backoff = true;
 					break;
 				}
@@ -2168,7 +2203,10 @@ async fn run_session(
 				}
 				_ = tokio::time::sleep_until(ready_deadline), if ready_at.is_none() => break,
 				_ = timer.tick() => {
-					if heartbeat.tick(Instant::now(), interval).is_err() { break; }
+					if heartbeat.tick(Instant::now(), interval).is_err() {
+						left(report, was_ready, "heartbeat not acknowledged", None);
+						break;
+					}
 					// A heartbeat session that lapsed and restarted is announced first.
 					if ready_at.is_some()
 						&& let Some(session) = qos.session()
@@ -2185,8 +2223,10 @@ async fn run_session(
 							None => continue,
 						},
 						Some(Err(error)) => {
+							let cause = socket_error_cause(&error);
 							let failure = socket_failure(error);
 							if failure.ends_session() { return Err(failure); }
+							left(report, was_ready, cause, None);
 							break;
 						},
 						other => other,
@@ -2210,9 +2250,13 @@ async fn run_session(
 									if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { break; }
 									heartbeat.sent(Instant::now());
 								}
-								7 => break,
+								7 => {
+									left(report, was_ready, "Discord asked for a reconnect", Some(7));
+									break;
+								}
 								9 => {
 									let resumable: bool = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
+									left(report, was_ready, if resumable { "invalid session, resumable" } else { "invalid session, not resumable" }, Some(9));
 									if !resumable { state = ResumeState::default(); }
 									emit(Event::Disconnected)?;
 									sleep(Duration::from_millis(1000 + jitter_ms(4000))).await;
@@ -2645,7 +2689,10 @@ async fn run_session(
 						Some(Ok(Frame::Ping(data))) => { if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Pong(data))).await, Ok(Ok(()))) { break; } }
 						Some(Ok(Frame::Pong(_))) => {},
 						Some(Ok(Frame::Binary(_))) => return Err(Failure::Protocol),
-						_ => break,
+						_ => {
+							left(report, was_ready, "socket ended without a close frame", None);
+							break;
+						}
 					}
 				}
 			}
@@ -3653,7 +3700,8 @@ mod tests {
 					events
 						.iter()
 						.filter(|event| **event == "disconnected")
-						.count() >= 2
+						.count()
+						>= 2
 				);
 				assert_eq!(
 					events

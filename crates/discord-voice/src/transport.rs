@@ -485,20 +485,16 @@ async fn run_inner(
 	let mut heard = false;
 	let mut speaking = false;
 	let mut silence = 0u8;
-	// Capture stays mono; each mono frame is sent as dual-mono stereo Opus at the
-	// maximum 510 kb/s constant-bitrate Music profile (1,275-byte 20 ms packets,
-	// about 528 kb/s on the wire with RTP/DAVE/transport overhead).
+	// Capture stays mono. The default follows the channel bitrate with VBR and in-band FEC,
+	// as Discord's client does; Maximum sends dual-mono stereo at 510 kb/s CBR (1,275-byte
+	// 20 ms packets, about 528 kb/s on the wire with RTP/DAVE/transport overhead).
 	let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)
 		.map_err(|_| "Opus encoder initialization failed")?;
-	encoder
-		.set_bitrate(Bitrate::Bits(510_000))
-		.map_err(|_| "Opus bitrate configuration failed")?;
-	encoder
-		.set_vbr(false)
-		.map_err(|_| "Opus VBR configuration failed")?;
-	encoder
-		.set_vbr_constraint(false)
-		.map_err(|_| "Opus VBR constraint configuration failed")?;
+	let mut microphone = {
+		let control = *controls.borrow();
+		crate::microphone::Encoding::new(control.microphone, control.channel_bitrate)
+	};
+	microphone.apply(&mut encoder)?;
 	// Capture is 32-bit float; the source carries at least 24 significant bits.
 	encoder
 		.set_lsb_depth(24)
@@ -507,20 +503,8 @@ async fn run_inner(
 		.set_complexity(10)
 		.map_err(|_| "Opus complexity configuration failed")?;
 	encoder
-		.set_signal(opus2::Signal::Music)
-		.map_err(|_| "Opus signal configuration failed")?;
-	encoder
-		.set_force_channels(Some(Channels::Stereo))
-		.map_err(|_| "Opus stereo configuration failed")?;
-	encoder
 		.set_max_bandwidth(opus2::Bandwidth::Fullband)
 		.map_err(|_| "Opus bandwidth configuration failed")?;
-	encoder
-		.set_inband_fec(false)
-		.map_err(|_| "Opus FEC configuration failed")?;
-	encoder
-		.set_packet_loss_perc(0)
-		.map_err(|_| "Opus packet-loss configuration failed")?;
 	encoder
 		.set_dtx(false)
 		.map_err(|_| "Opus DTX configuration failed")?;
@@ -675,6 +659,8 @@ async fn run_inner(
 						   for media in requests {let (header,body)=pli(ssrc,media);udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice RTCP send failed")?;}
 					   }
 					   let control=*controls.borrow();
+					   let wanted=crate::microphone::Encoding::new(control.microphone,control.channel_bitrate);
+					   if wanted!=microphone {wanted.apply(&mut encoder)?;microphone=wanted;}
 					   let camera_enabled=enabled && video.available() && control.camera!=0;
 					   let camera_changed=video.generation!=control.camera;
 					   if !camera_enabled || camera_changed {video.restart();}
@@ -1107,6 +1093,51 @@ pub const DISCONNECTED_BY_DISCORD: &str = "Discord disconnected this device from
 /// Whether a heartbeat acknowledgement names the latest outstanding nonce or one of the
 /// `missed` heartbeats sent before it; a late acknowledgement still proves liveness.
 /// Others are stale duplicates of an already answered heartbeat and are ignored.
+/// Names how the stream socket was lost by its error kind alone, so a share that ends this way
+/// says whether Discord dropped the connection or the socket failed locally.
+fn stream_socket_loss(error: Option<&tokio_tungstenite::tungstenite::Error>) -> &'static str {
+	use std::io::ErrorKind;
+	use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+	match error {
+		None => "Discord stream socket failed: ended without a close frame",
+		Some(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
+			"Discord stream socket failed: dropped without a close frame"
+		}
+		Some(Error::Protocol(_)) => "Discord stream socket failed: protocol error",
+		Some(Error::Io(error)) => match error.kind() {
+			ErrorKind::ConnectionReset => "Discord stream socket failed: reset by peer",
+			ErrorKind::ConnectionAborted => "Discord stream socket failed: aborted",
+			ErrorKind::UnexpectedEof => "Discord stream socket failed: ended mid-frame",
+			ErrorKind::TimedOut => "Discord stream socket failed: timed out",
+			ErrorKind::BrokenPipe => "Discord stream socket failed: broken pipe",
+			_ => "Discord stream socket failed: I/O error",
+		},
+		Some(Error::Tls(_)) => "Discord stream socket failed: TLS error",
+		Some(Error::Capacity(_)) => "Discord stream socket failed: frame too large",
+		Some(Error::ConnectionClosed | Error::AlreadyClosed) => {
+			"Discord stream socket failed: already closed"
+		}
+		Some(_) => "Discord stream socket failed",
+	}
+}
+/// A stream close with the voice close code Discord gave, from a fixed list.
+fn stream_close(code: Option<u16>) -> &'static str {
+	match code {
+		None => "Discord stream connection closed",
+		Some(1000) => "Discord stream connection closed (1000 normal)",
+		Some(1001) => "Discord stream connection closed (1001 going away)",
+		Some(1006) => "Discord stream connection closed (1006 abnormal)",
+		Some(4006) => "Discord stream connection closed (4006 session no longer valid)",
+		Some(4009) => "Discord stream connection closed (4009 session timeout)",
+		Some(4011) => "Discord stream connection closed (4011 server not found)",
+		Some(4014) => "Discord stream connection closed (4014 disconnected)",
+		Some(4015) => "Discord stream connection closed (4015 voice server crashed)",
+		Some(4021) => "Discord stream connection closed (4021 rate limited)",
+		Some(4022) => "Discord stream connection closed (4022 call terminated)",
+		Some(4000..=4999) => "Discord stream connection closed (other 4xxx code)",
+		Some(_) => "Discord stream connection closed (other code)",
+	}
+}
 fn acknowledges(awaiting: Option<u64>, missed: u8, nonce: Option<u64>) -> bool {
 	awaiting
 		.zip(nonce)
@@ -1863,7 +1894,7 @@ async fn run_stream_inner(
 				receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,first);
 			},
 			event=ws.next()=>{
-				let Some(Ok(event))=event else {return Err("Discord stream socket failed");};
+				let event=match event {Some(Ok(event))=>event,lost=>return Err(stream_socket_loss(lost.and_then(Result::err).as_ref()))};
 				if signal_window.elapsed()>Duration::from_secs(1){signal_window=Instant::now();signal_count=0;}
 				signal_count+=1;if signal_count>256{return Err("Stream signaling exceeded the bounded processing rate");}
 				match event {
@@ -1934,7 +1965,7 @@ async fn run_stream_inner(
 						}
 					},
 					Message::Binary(bytes)=>{if bytes.len()<3{return Err("Truncated stream DAVE signaling");}seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));metrics.signal(Signal::Binary,1);metrics.signal(match bytes[2]{25=>Signal::ExternalSender,27=>Signal::Proposals,29|30=>Signal::Commit,_=>Signal::Other},1);match bytes[2]{25=>dave.session.set_external_sender(&bytes[3..]).map_err(|_|"Stream DAVE external sender validation failed")?,27=>if let Some(response)=dave.proposals(&bytes[3..])?{send(&mut ws,Message::Binary(response.into())).await?;},29|30=>{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);match dave.group_changed(bytes[2],&bytes[3..]){Ok(id)=>if id!=0{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;metrics.signal(Signal::TransitionReadySent,1);},Err(_)=>{if bytes.len()<5{return Err("Truncated stream DAVE transition");}let id=u16::from_be_bytes([bytes[3],bytes[4]]);json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await?;dave.reset()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);}}},_=>return Err("Unsupported stream DAVE opcode")}},
-					Message::Ping(data)=>send(&mut ws,Message::Pong(data)).await?, Message::Close(_)=>return Err("Discord stream connection closed"), _=>{}
+					Message::Ping(data)=>send(&mut ws,Message::Pong(data)).await?, Message::Close(frame)=>return Err(stream_close(frame.map(|frame|u16::from(frame.code)))), _=>{}
 				}
 			}
 		}
@@ -3134,12 +3165,21 @@ mod tests {
 				.session
 				.decrypt(1, davey::MediaType::AUDIO, &ciphertext)
 				.unwrap();
-			// Retain upstream's stereo CBR microphone wire format through this integration.
-			assert_eq!(
-				opus2::packet::get_nb_channels(&encoded).unwrap(),
-				Channels::Stereo
-			);
-			assert_eq!(encoded.len(), 1275);
+			// Guild calls here choose Maximum: upstream's stereo CBR wire format. DM calls use
+			// the default, which follows the 64 kb/s DM bitrate with mono VBR packets.
+			if guild {
+				assert_eq!(
+					opus2::packet::get_nb_channels(&encoded).unwrap(),
+					Channels::Stereo
+				);
+				assert_eq!(encoded.len(), 1275);
+			} else {
+				assert_eq!(
+					opus2::packet::get_nb_channels(&encoded).unwrap(),
+					Channels::Mono
+				);
+				assert!(encoded.len() < 1275);
+			}
 			let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
 			let mut out = [0.0; 960];
 			assert_eq!(
@@ -3230,7 +3270,14 @@ mod tests {
 		let (capture_tx, capture) = std::sync::mpsc::sync_channel(8);
 		capture_tx.try_send([0.25; 960]).unwrap();
 		let (playback, playback_rx) = std::sync::mpsc::sync_channel(8);
-		let (control_tx, control_rx) = watch::channel(Controls::default());
+		let (control_tx, control_rx) = watch::channel(Controls {
+			microphone: if guild {
+				model::voice_settings::MicrophoneQuality::Maximum
+			} else {
+				model::voice_settings::MicrophoneQuality::Channel
+			},
+			..Controls::default()
+		});
 		let (_camera_tx, camera_rx) = std::sync::mpsc::sync_channel(1);
 		let (status_tx, mut status_rx) = tokio::sync::mpsc::channel(8);
 		let (latency_tx, latency_rx) = std::sync::mpsc::sync_channel(8);
